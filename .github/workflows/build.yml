@@ -1,0 +1,101 @@
+name: Ava
+on:
+  push:
+    branches: ['**']
+  workflow_dispatch:
+    inputs:
+      verify:
+        description: Test real models on Windows and Android emulator
+        type: boolean
+        default: true
+permissions:
+  contents: read
+
+jobs:
+  windows:
+    runs-on: windows-2022
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - run: node ci/grammar-test.cjs
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '8.0.x'
+      - run: python ci/prepare.py
+      - run: dotnet publish windows/Ava.csproj -c Release -r win-x64 --self-contained true -o windows/publish
+      - name: Build installer
+        shell: pwsh
+        run: |
+          $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+          if (!(Test-Path $iscc)) { choco install innosetup -y --no-progress }
+          & $iscc windows/setup.iss
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Ava-Windows-x64
+          path: windows/Output/*.exe
+          if-no-files-found: error
+      - name: Test installed web assets in WebView2
+        if: inputs.verify
+        shell: pwsh
+        run: |
+          python ci/enable_tests.py
+          Copy-Item web/index.html,web/verify.js windows/publish/web -Force
+          $env:AVA_VERIFY='1'
+          $p=Start-Process windows/publish/Ava.exe -PassThru -WindowStyle Hidden
+          if (!$p.WaitForExit(360000)) { throw "WebView2 timeout" }
+          Get-Content "$env:LOCALAPPDATA/AvaVoice/verification.txt"
+          if ($p.ExitCode -ne 0) { throw "WebView2 test failed" }
+
+  android:
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v4
+      - run: node ci/grammar-test.cjs
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: android-actions/setup-android@v3
+        with:
+          packages: 'platform-tools'
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.11.1'
+      - run: sdkmanager "platforms;android-35" "build-tools;35.0.0"
+      - run: python3 ci/prepare.py
+      - name: Build APK
+        env:
+          SIGNING_KEY: ${{ secrets.SIGNING_KEY }}
+          STORE_PASSWORD: ${{ secrets.STORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        run: |
+          if [ -n "$SIGNING_KEY" ]; then
+            printf %s "$SIGNING_KEY" | base64 -d > android/release.jks
+          else
+            echo "::warning::Using a temporary Android debug signing key"
+          fi
+          gradle -p android assembleRelease --no-daemon
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Ava-Android
+          path: android/build/outputs/apk/release/*.apk
+          if-no-files-found: error
+      - name: Prepare WebView test
+        if: inputs.verify
+        run: |
+          python3 ci/enable_tests.py
+          gradle -p android assembleDebug --no-daemon
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+      - uses: reactivecircus/android-emulator-runner@v2
+        if: inputs.verify
+        with:
+          api-level: 35
+          arch: x86_64
+          target: google_apis
+          ram-size: 3072M
+          disable-animations: true
+          script: bash ci/android-test.sh
